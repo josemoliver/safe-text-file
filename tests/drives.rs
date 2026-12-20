@@ -76,6 +76,30 @@ fn keeps_its_promises(folder: &Path, outside: &Path) {
     }
     assert!(!file.changed().unwrap());
 
+    // Saving under a name, to a new file and over one that was agreed to.
+    let saved_as = outside.join("b.txt");
+    let mut renamed =
+        File::save_as(folder.join("b.txt"), text("as\r\n"), Overwrite::Never).unwrap();
+    assert_eq!(fs::read(&saved_as).unwrap(), b"as\r\n");
+    assert!(!renamed.changed().unwrap());
+    renamed.save(text("more"), Overwrite::Never).unwrap();
+    let refused = File::save_as(folder.join("b.txt"), text("no"), Overwrite::Never);
+    assert!(
+        matches!(&refused, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::AlreadyExists),
+        "{refused:?}"
+    );
+    fs::write(&saved_as, b"THEIRS").unwrap();
+    let copy = renamed.external_copy().unwrap().unwrap();
+    assert_eq!(copy.text, text("THEIRS"));
+    let mut resumed = File::resume(folder.join("b.txt"), renamed.baseline()).unwrap();
+    assert!(resumed.changed().unwrap());
+    resumed
+        .save(text("yours"), Overwrite::Revision(&copy.revision))
+        .unwrap();
+    File::save_as(folder.join("b.txt"), text("final"), Overwrite::Always).unwrap();
+    assert_eq!(fs::read(&saved_as).unwrap(), b"final");
+    fs::remove_file(&saved_as).unwrap();
+
     // Other ways to write, and a refusal.
     replace(&path, b"replaced", || Ok(())).unwrap();
     replace_private(&path, b"private").unwrap();

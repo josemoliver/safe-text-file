@@ -1197,3 +1197,209 @@ fn every_error_variant_has_a_clear_message() {
         assert!(std::error::Error::source(&error).is_none());
     }
 }
+
+#[test]
+fn only_one_of_many_saving_as_a_new_file_creates_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    let start = std::sync::Barrier::new(8);
+    let created: Vec<File> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|id: usize| {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    File::save_as(path, text(&id.to_string()), Overwrite::Never).ok()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    // The winner has what it wrote, and the others touched nothing.
+    assert_eq!(created.len(), 1);
+    assert_eq!(fs::read(&path).unwrap(), created[0].text().text.as_bytes());
+    assert!(!created[0].changed().unwrap());
+    assert_eq!(count(directory.path()), 1);
+}
+
+#[test]
+fn saving_as_over_a_read_only_file_changes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+
+    let seen = File::open(&path).unwrap().baseline().to_owned();
+    let revision = format!("{seen}:0");
+    let results = [
+        File::save_as(&path, text("mine"), Overwrite::Never).map(drop),
+        File::save_as(&path, text("mine"), Overwrite::Always).map(drop),
+        File::save_as(&path, text("mine"), Overwrite::Revision(&revision)).map(drop),
+    ];
+    let content = fs::read(&path).unwrap();
+    let files = count(directory.path());
+    fs::set_permissions(&path, writable).unwrap();
+    for result in &results {
+        assert!(result.is_err(), "{result:?}");
+    }
+    assert!(matches!(
+        &results[1],
+        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied
+    ));
+    assert_eq!(content, b"original");
+    assert_eq!(files, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_as_keeps_the_permissions_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    File::save_as(&path, text("mine"), Overwrite::Always).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o640);
+
+    // A new file is as any other, and not private.
+    let other = directory.path().join("b.txt");
+    File::save_as(&other, text("new"), Overwrite::Never).unwrap();
+    let new = fs::metadata(&other).unwrap().permissions().mode();
+    assert_eq!(new & 0o600, 0o600);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_as_keeps_an_access_control_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    // Not every filesystem has them. Where there are none, there is nothing to keep.
+    let Ok(set) = std::process::Command::new("setfacl")
+        .args(["-m", "u:nobody:r"])
+        .arg(&path)
+        .status()
+    else {
+        return;
+    };
+    if !set.success() {
+        return;
+    }
+    let listing = |path: &Path| {
+        let output = std::process::Command::new("getfacl")
+            .arg("-c")
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = listing(&path);
+    assert!(before.contains("user:nobody:r--"), "{before}");
+
+    File::save_as(&path, text("mine"), Overwrite::Always).unwrap();
+    assert_eq!(listing(&path), before);
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn saving_as_keeps_an_access_control_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "old").unwrap();
+    run("/bin/chmod", &["+a", "daemon allow read"], &path);
+    let before = entries(&path);
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    File::save_as(&path, text("new"), Overwrite::Always).unwrap();
+    assert_eq!(entries(&path), before);
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+#[test]
+fn saving_as_a_long_name_works() {
+    let directory = tempfile::tempdir().unwrap();
+    // Longer than Windows takes without `\\?\`, in folders that are not too long for others.
+    let mut folder = directory.path().to_path_buf();
+    for _ in 0..4 {
+        folder.push("d".repeat(60));
+    }
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(format!("{}.txt", "z".repeat(80)));
+    assert!(cfg!(not(windows)) || path.as_os_str().len() > 260);
+
+    let mut file = File::save_as(&path, text("one"), Overwrite::Never).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"one");
+    file.save(text("two"), Overwrite::Never).unwrap();
+    let again = File::save_as(&path, text("three"), Overwrite::Always).unwrap();
+    assert_eq!(again.path(), file.path());
+    assert!(file.changed().unwrap());
+    assert!(!again.changed().unwrap());
+    assert_eq!(count(&folder), 1);
+}
+
+#[test]
+fn an_external_copy_over_the_limit_is_refused_but_still_has_a_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "one").unwrap();
+    let mut file = File::options().max_bytes(5).open(&path).unwrap();
+
+    fs::write(&path, "far too long").unwrap();
+    assert!(matches!(file.external_copy(), Err(Error::TooLarge(5))));
+    assert!(matches!(file.external_revision(), Err(Error::TooLarge(5))));
+    assert!(matches!(file.save(text("mine"), Overwrite::Always), Ok(())));
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+}
+
+#[test]
+fn a_resumed_read_only_file_says_so_and_is_not_saved_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    let baseline = File::open(&path).unwrap().baseline().to_owned();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+
+    let mut file = File::resume(&path, &baseline).unwrap();
+    let saved = file.save(text("mine"), Overwrite::Never);
+    let content = fs::read(&path).unwrap();
+    let is_readonly = file.is_readonly();
+    fs::set_permissions(&path, writable).unwrap();
+    assert!(is_readonly);
+    assert!(matches!(
+        saved,
+        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied
+    ));
+    assert_eq!(content, b"original");
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_as_replaces_a_dangling_symlink_only_when_told_to() {
+    let directory = tempfile::tempdir().unwrap();
+    let link = directory.path().join("link.txt");
+    std::os::unix::fs::symlink(directory.path().join("absent.txt"), &link).unwrap();
+
+    for overwrite in [Overwrite::Never, Overwrite::Revision("any")] {
+        assert!(File::save_as(&link, text("one"), overwrite).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
+    let file = File::save_as(&link, text("one"), Overwrite::Always).unwrap();
+    assert!(!fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read(&link).unwrap(), b"one");
+    assert_eq!(file.path(), fs::canonicalize(&link).unwrap());
+    assert!(!directory.path().join("absent.txt").exists());
+    assert_eq!(count(directory.path()), 1);
+}
