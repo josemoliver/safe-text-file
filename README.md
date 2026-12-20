@@ -16,6 +16,8 @@ programs that change files they did not create.
 | To | Use |
 |---|---|
 | Edit a text file and save it, noticing outside changes | `File::open`, then `save` |
+| Save text under another name, or for the first time, and go on editing it there | `File::save_as` |
+| Go on with a draft kept from an earlier run, noticing changes made since | `File::resume` |
 | Write bytes to a file, new or existing | `replace` |
 | The same for settings or drafts: on Unix, a new file is readable by its owner only | `replace_private` |
 | Write a file only if there is none | `create_new` |
@@ -79,12 +81,25 @@ assert_eq!(text.encode()?, b"one\r\nand a half\r\ntwo\r\n");
 # Ok::<(), safe_text_file::Error>(())
 ```
 
+To show or convert line endings, use `usual_ending`, `has_mixed_endings` and `set_endings`.
+
 For files larger than the default limit of 16 MiB:
 
 ```rust,no_run
 let file = safe_text_file::File::options()
     .max_bytes(64 * 1024 * 1024)
     .open("big.log")?;
+# Ok::<(), safe_text_file::Error>(())
+```
+
+For "Save As", or the first save of an untitled document:
+
+```rust,no_run
+use safe_text_file::{File, LineEnding, Overwrite, Text};
+
+let text = Text::new("Hello\n", LineEnding::Lf);
+// `Never` fails if there is a file already. Use `Always` once the person agreed to replace it.
+let file = File::save_as("copy.txt", text, Overwrite::Never)?;
 # Ok::<(), safe_text_file::Error>(())
 ```
 
@@ -111,8 +126,13 @@ safe_text_file::create_new("notes.txt", b"Hello\n")?;
 | `save(text, Overwrite::Revision(&revision))` | overwrites only that revision | `Error::Missing` |
 | `recreate(text)` | `Error::Changed` | writes it again |
 
-Use `external_revision` to ask what is on disk, show it to the person, and pass the answer back
-as `Overwrite::Revision`. A later edit then cannot be overwritten unseen.
+Use `external_copy` to read what is on disk, show its `text` to the person, and pass its `revision`
+back as `Overwrite::Revision`. A later edit then cannot be overwritten unseen. If the copy on disk
+is not text, `external_copy` fails with `Error::Encoding`, but `external_revision` still gives its
+revision.
+
+To notice changes made while your program was not running, store `baseline()` with the draft, and
+open the file with `File::resume`.
 
 To merge instead of asking, open the file again and repeat the edit, as
 [`examples/conflict.rs`](https://github.com/josemoliver/safe-text-file/blob/main/examples/conflict.rs)
@@ -186,7 +206,7 @@ Read these before relying on the crate.
 ### What is not preserved
 
 - **Hard links** to a replaced file keep the old contents.
-- **Symlinks:** `File::open` follows them. On Unix `replace` and `replace_private` replace the
+- **Symlinks:** `File::open` and `File::save_as` follow them. On Unix `replace` and `replace_private` replace the
   link itself with a regular file; on Windows they fail if it leads to an existing file.
   Canonicalize the path first to write to the file it leads to.
 - **Extended attributes** are not carried over on Linux and macOS. ACLs are, except NFSv4 ones on

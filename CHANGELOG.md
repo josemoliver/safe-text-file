@@ -3,6 +3,20 @@
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0, a change in the
 second number may break the API.
 
+## [0.1.2] - 2026-12-20
+
+### Added
+
+- `File::save_as`, and `Options::save_as` for another size limit, write text to a new or existing
+  file and return it opened, without reading it back.
+- `File::external_copy` gives the text on disk together with its revision, from one read, so that
+  what a person is shown is what they agree to overwrite.
+- `File::resume`, and `Options::resume` for another size limit, open a file to go on with a draft
+  from an earlier run. Given the `baseline` stored with it, changes made since are noticed.
+- `Text::new` and `Text::default` make text that did not come from a file.
+- `Text::usual_ending`, `Text::has_mixed_endings` and `Text::set_endings` tell and convert line
+  endings.
+
 ## [0.1.1] - 2026-12-20
 
 ### Fixed
