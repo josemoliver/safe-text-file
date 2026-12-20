@@ -364,7 +364,18 @@ pub struct File {
     max_bytes: u64,
 }
 
+/// The copy on disk, as [`File::external_copy`] found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExternalCopy {
+    /// What the copy holds.
+    pub text: Text,
+    /// Identifies the copy, for [`Overwrite::Revision`].
+    pub revision: String,
+}
+
 /// What [`File::save`] does about a file that changed on disk since it was last read or written.
+/// For [`File::save_as`], which has not read the file, any file at the path counts as changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Overwrite<'a> {
@@ -374,6 +385,7 @@ pub enum Overwrite<'a> {
     Always,
     /// Write only while [`File::external_revision`] returns this value, so that a person who
     /// agreed to overwrite one copy does not overwrite another unseen.
+    /// [`File::external_copy`] gives the same value, with the text.
     Revision(&'a str),
 }
 
@@ -430,6 +442,65 @@ impl Options {
             text,
             max_bytes: self.max_bytes,
         })
+    }
+
+    /// Writes `text` to a file that need not be open, or exist, and returns it opened. See
+    /// [`File::save_as`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`File::save_as`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// # let path = folder.path().join("notes.txt");
+    /// use safe_text_file::{Error, File, Overwrite, Text};
+    ///
+    /// let options = File::options().max_bytes(5);
+    /// let refused = options.save_as(&path, Text::decode(b"too long")?, Overwrite::Never);
+    /// assert!(matches!(refused, Err(Error::TooLarge(5))));
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn save_as(
+        &self,
+        path: impl AsRef<Path>,
+        text: Text,
+        overwrite: Overwrite<'_>,
+    ) -> Result<File, Error> {
+        let path = path.as_ref();
+        // No bytes have this baseline, so whatever is on disk counts as changed.
+        let mut file = File {
+            path: resolve(path).map_err(io_at(path))?,
+            baseline: String::new(),
+            text: Text {
+                text: String::new(),
+                endings: Vec::new(),
+                bom: false,
+            },
+            readonly: false,
+            identity: 0,
+            max_bytes: self.max_bytes,
+        };
+        match overwrite {
+            Overwrite::Never => file.create(text)?,
+            _ => file.save(text, overwrite)?,
+        }
+        Ok(file)
+    }
+}
+
+/// `path` with symlinks resolved, as [`File`] keeps it, though there may be no file there yet.
+fn resolve(path: &Path) -> std::io::Result<PathBuf> {
+    // On Windows this also tidies the name, which is no longer done once it follows `\\?\`.
+    let full = long(path)?;
+    match fs::canonicalize(&full) {
+        Err(error) if is_gone(&error) => {
+            let name = full.file_name().ok_or(error)?;
+            Ok(fs::canonicalize(folder_of(&full))?.join(name))
+        }
+        resolved => resolved,
     }
 }
 
@@ -552,6 +623,53 @@ impl File {
         Options::default().open(path)
     }
 
+    /// Writes `text` to `path` and returns the file opened, as for "Save As" or the first save of
+    /// an untitled document. Opening the path after writing it could instead take up what another
+    /// program wrote in between.
+    ///
+    /// `overwrite` says what to do if there is a file at `path` already:
+    ///
+    /// - [`Overwrite::Never`] fails and leaves it as it was.
+    /// - [`Overwrite::Always`] replaces it, for when the person has agreed to that, as most file
+    ///   dialogs ask. It need not be a text file. Its permissions are kept.
+    /// - [`Overwrite::Revision`] replaces only that copy, and needs it to be there.
+    ///
+    /// Symlinks are followed, but with [`Overwrite::Always`] one that leads nowhere is itself
+    /// replaced. A [`File`] that is already open is not affected, even if it is at the same path.
+    ///
+    /// # Errors
+    ///
+    /// With [`Overwrite::Never`], those of [`create_new`], which include [`Error::Io`] of the kind
+    /// [`AlreadyExists`](std::io::ErrorKind::AlreadyExists). Otherwise those of
+    /// [`save`](Self::save). Those of [`Text::encode`] or [`Error::TooLarge`] for text that cannot
+    /// be written. An [`Error::Io`] from looking at the file just after it was written means the
+    /// text is on disk, though no [`File`] is returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// # let path = folder.path().join("notes.txt");
+    /// use safe_text_file::{File, Overwrite, Text};
+    ///
+    /// let mut file = File::save_as(&path, Text::decode(b"one")?, Overwrite::Never)?;
+    /// file.save(Text::decode(b"two")?, Overwrite::Never)?;
+    ///
+    /// // There is a file now, so it takes more to replace it.
+    /// let other = Text::decode(b"three")?;
+    /// assert!(File::save_as(&path, other.clone(), Overwrite::Never).is_err());
+    /// File::save_as(&path, other, Overwrite::Always)?;
+    /// assert_eq!(std::fs::read(&path)?, b"three");
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn save_as(
+        path: impl AsRef<Path>,
+        text: Text,
+        overwrite: Overwrite<'_>,
+    ) -> Result<Self, Error> {
+        Self::options().save_as(path, text, overwrite)
+    }
+
     /// The bytes to write for `text`, if this file may hold that many.
     fn encode(&self, text: &Text) -> Result<Vec<u8>, Error> {
         let bytes = text.encode()?;
@@ -561,15 +679,18 @@ impl File {
         Ok(bytes)
     }
 
-    fn disk_snapshot(&self) -> Result<(String, u64), Error> {
-        match read_bytes(&self.path, self.max_bytes) {
-            Ok(bytes) => Ok((
-                fingerprint(&bytes),
-                identity(&self.path).map_err(io_at(&self.path))?,
-            )),
-            Err(Error::Io { source, .. }) if is_gone(&source) => Err(Error::Missing),
-            Err(e) => Err(e),
-        }
+    /// The bytes on disk and their revision, if they differ from those last read or written.
+    fn external(&self) -> Result<Option<(Vec<u8>, String)>, Error> {
+        let bytes = match read_bytes(&self.path, self.max_bytes) {
+            Err(Error::Io { source, .. }) if is_gone(&source) => return Err(Error::Missing),
+            read => read?,
+        };
+        let hash = fingerprint(&bytes);
+        // If the file is replaced just before this, the revision fits neither copy, unless they
+        // are equal, so it permits overwriting neither.
+        let identity = identity(&self.path).map_err(io_at(&self.path))?;
+        Ok((hash != self.baseline || identity != self.identity)
+            .then(|| (bytes, format!("{hash}:{identity}"))))
     }
 
     /// Identifies the copy on disk if it differs from the one last read or written, else
@@ -594,9 +715,45 @@ impl File {
     /// # Ok::<(), safe_text_file::Error>(())
     /// ```
     pub fn external_revision(&self) -> Result<Option<String>, Error> {
-        let (hash, identity) = self.disk_snapshot()?;
-        Ok((hash != self.baseline || identity != self.identity)
-            .then(|| format!("{hash}:{identity}")))
+        Ok(self.external()?.map(|(_, revision)| revision))
+    }
+
+    /// The copy on disk if it differs from the one last read or written, else `None`. Its text
+    /// and revision come from the same read, so a person who is shown the text and agrees to
+    /// overwrite it overwrites nothing else.
+    ///
+    /// The text can equal [`text`](Self::text), if the file was replaced by an identical one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`external_revision`](Self::external_revision), and [`Error::Encoding`] if the
+    /// copy is not text. `external_revision` can still identify it then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// # let path = folder.path().join("notes.txt");
+    /// use safe_text_file::{File, Overwrite, Text};
+    ///
+    /// std::fs::write(&path, "one")?;
+    /// let mut file = File::open(&path)?;
+    /// std::fs::write(&path, "theirs")?;
+    ///
+    /// if let Some(copy) = file.external_copy()? {
+    ///     println!("On disk now: {}", copy.text.text);
+    ///     // Once the person agrees:
+    ///     file.save(Text::decode(b"mine")?, Overwrite::Revision(&copy.revision))?;
+    /// }
+    /// assert_eq!(std::fs::read(&path)?, b"mine");
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn external_copy(&self) -> Result<Option<ExternalCopy>, Error> {
+        let Some((bytes, revision)) = self.external()? else {
+            return Ok(None);
+        };
+        let text = Text::decode(&bytes)?;
+        Ok(Some(ExternalCopy { text, revision }))
     }
 
     /// Whether the file on disk differs from the one last read or written.
@@ -702,13 +859,18 @@ impl File {
     /// # Ok::<(), safe_text_file::Error>(())
     /// ```
     pub fn recreate(&mut self, text: Text) -> Result<(), Error> {
-        let bytes = self.encode(&text)?;
-        create_new(&self.path, &bytes).map_err(|error| match error {
+        self.create(text).map_err(|error| match error {
             Error::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists => {
                 Error::Changed
             }
             other => other,
-        })?;
+        })
+    }
+
+    /// Writes `text` to a new file at this path, and records it.
+    fn create(&mut self, text: Text) -> Result<(), Error> {
+        let bytes = self.encode(&text)?;
+        create_new(&self.path, &bytes)?;
         self.baseline = fingerprint(&bytes);
         self.identity = identity(&self.path).map_err(io_at(&self.path))?;
         let metadata = fs::metadata(&self.path).map_err(io_at(&self.path))?;

@@ -40,7 +40,18 @@ fn a_bare_file_name_is_saved_in_the_current_folder() {
         b"saved"
     );
 
-    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
+    let file = safe_text_file::File::save_as(
+        "as.txt",
+        safe_text_file::Text::decode(b"one").unwrap(),
+        safe_text_file::Overwrite::Never,
+    )
+    .unwrap();
+    assert_eq!(
+        file.path(),
+        std::fs::canonicalize(directory.path().join("as.txt")).unwrap()
+    );
+
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 4);
     // Windows cannot remove the current folder.
     std::env::set_current_dir(std::env::temp_dir()).unwrap();
 }
