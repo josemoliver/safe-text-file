@@ -103,3 +103,90 @@ fn the_opened_text_can_be_put_back_over_a_change() {
     assert_eq!(fs::read(&path).unwrap(), b"original");
     assert!(!file.changed().unwrap());
 }
+
+#[test]
+fn sequential_saves_update_state_and_stay_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "one\r\n").unwrap();
+    let mut file = File::open(&path).unwrap();
+
+    for (typed, expected) in [
+        ("one\ntwo\n", b"one\r\ntwo\r\n".as_slice()),
+        ("one\ntwo\nthree\n", b"one\r\ntwo\r\nthree\r\n".as_slice()),
+        ("", b"".as_slice()),
+    ] {
+        let mut edited = file.text().clone();
+        edited.set_text(typed);
+        file.save(edited.clone(), Overwrite::Never).unwrap();
+        assert!(!file.changed().unwrap());
+        assert_eq!(file.external_revision().unwrap(), None);
+        assert_eq!(file.text(), &edited);
+        assert_eq!(file.baseline(), safe_text_file::fingerprint(expected));
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
+}
+
+#[test]
+fn external_revision_tracks_reverts_and_identical_replacements() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    let mut file = File::open(&path).unwrap();
+
+    // Editing away and reverting in place leaves no external change, and invalidates the old token.
+    fs::write(&path, "other").unwrap();
+    let rev = file.external_revision().unwrap().unwrap();
+    assert_eq!(
+        file.external_revision().unwrap().as_deref(),
+        Some(rev.as_str())
+    );
+    fs::write(&path, "original").unwrap();
+    assert!(!file.changed().unwrap());
+    assert_eq!(file.external_revision().unwrap(), None);
+    assert!(matches!(
+        file.save(text("mine"), Overwrite::Revision(&rev)),
+        Err(Error::Changed)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+
+    // Replacing the file with identical bytes is still a distinct revision that can be overwritten.
+    replace(&path, b"original", || Ok(())).unwrap();
+    let replaced = file.external_revision().unwrap().unwrap();
+    assert_ne!(replaced, rev);
+    file.save(text("mine"), Overwrite::Revision(&replaced))
+        .unwrap();
+    assert!(!file.changed().unwrap());
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+}
+
+#[test]
+fn binary_replacement_is_reported_as_a_change_and_can_be_overwritten_by_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    let mut file = File::open(&path).unwrap();
+
+    fs::write(&path, [0xff, 0xfe, 0x00, b'a']).unwrap();
+    assert!(file.changed().unwrap());
+    let seen = file.external_revision().unwrap().unwrap();
+    assert!(matches!(
+        file.save(text("mine"), Overwrite::Never),
+        Err(Error::Changed)
+    ));
+    file.save(text("mine"), Overwrite::Revision(&seen)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+}
+
+#[test]
+fn replacing_a_file_with_a_folder_reports_not_file_on_check() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    let file = File::open(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+
+    assert!(matches!(file.changed(), Err(Error::NotFile)));
+    assert!(matches!(file.external_revision(), Err(Error::NotFile)));
+}

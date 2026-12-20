@@ -228,8 +228,9 @@ impl Text {
     ///
     /// # Errors
     ///
-    /// [`Error::Nul`] if the text holds NUL, and [`Error::Newlines`] if it holds `\r` or `endings`
-    /// does not match its lines.
+    /// [`Error::Nul`] if the text holds NUL, and [`Error::Newlines`] if it holds `\r`, if `endings`
+    /// does not match its lines, or if an empty line ending in `\n` follows one ending in `\r`,
+    /// as the two would be read back as one `\r\n`.
     ///
     /// # Examples
     ///
@@ -243,6 +244,14 @@ impl Text {
             return Err(Error::Nul);
         }
         if self.text.contains('\r') || self.text.matches('\n').count() != self.endings.len() {
+            return Err(Error::Newlines);
+        }
+        let mut lines = self.text.split('\n').skip(1);
+        let joins = |pair: &[LineEnding]| {
+            let empty = lines.next() == Some("");
+            empty && pair == [LineEnding::Cr, LineEnding::Lf]
+        };
+        if self.endings.windows(2).any(joins) {
             return Err(Error::Newlines);
         }
         let mut bytes = if self.bom {
@@ -264,7 +273,8 @@ impl Text {
     ///
     /// Lines before and after the edit keep their endings. Within it, endings are reused in
     /// order, and any further line gets the one the file uses most (`\n` if it has none). The
-    /// new text may use any line endings; they only mark where its lines break.
+    /// new text may use any line endings; they only mark where its lines break. One exception: an
+    /// empty line after a `\r` ends in `\r` rather than `\n`, or the two would become one `\r\n`.
     ///
     /// # Examples
     ///
@@ -294,6 +304,12 @@ impl Text {
         let mut replaced = self.endings[before..old - after].iter();
         endings.extend((before..new - after).map(|_| *replaced.next().unwrap_or(&usual)));
         endings.extend_from_slice(&self.endings[old - after..old]);
+        // In order, so that a run of empty lines is mended throughout.
+        for i in 1..endings.len() {
+            if new_lines[i].is_empty() && endings[i - 1..=i] == [LineEnding::Cr, LineEnding::Lf] {
+                endings[i] = LineEnding::Cr;
+            }
+        }
         self.endings = endings;
         self.text = text;
     }
@@ -460,6 +476,20 @@ pub fn read_bytes(path: impl AsRef<Path>, max_bytes: u64) -> Result<Vec<u8>, Err
     Ok(bytes)
 }
 
+/// Whether the error says that there is no such file, not merely that it cannot be reached.
+fn is_gone(error: &std::io::Error) -> bool {
+    // Windows calls a server or share that cannot be found "not found" as well.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH};
+        let lost = [ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME];
+        if (error.raw_os_error()).is_some_and(|code| lost.contains(&(code as u32))) {
+            return false;
+        }
+    }
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
 /// Whether this user may not write to the file.
 // WHY: replacing a file only needs permission to write to its folder, so without asking, a file
 // someone else protected would be replaced, and become ours. The permission bits alone only tell
@@ -485,8 +515,9 @@ impl File {
         &self.baseline
     }
 
-    /// Whether this user could not write to the file when it was opened or recreated. If not,
-    /// saving can still fail, as it also needs permission to create files in the folder.
+    /// Whether this user could not write to the file when it was opened. A later
+    /// [`save`](Self::save) or [`recreate`](Self::recreate) that writes it brings this up to date.
+    /// If `false`, saving can still fail, as it also needs permission to create files in the folder.
     pub fn is_readonly(&self) -> bool {
         self.readonly
     }
@@ -536,9 +567,7 @@ impl File {
                 fingerprint(&bytes),
                 identity(&self.path).map_err(io_at(&self.path))?,
             )),
-            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-                Err(Error::Missing)
-            }
+            Err(Error::Io { source, .. }) if is_gone(&source) => Err(Error::Missing),
             Err(e) => Err(e),
         }
     }
@@ -643,6 +672,8 @@ impl File {
             return Ok(());
         }
         replace(&self.path, &bytes, check)?;
+        // `replace` refuses a read-only file, so what it just wrote is writable.
+        self.readonly = false;
         self.baseline = fingerprint(&bytes);
         self.identity = identity(&self.path).map_err(io_at(&self.path))?;
         self.text = text;
@@ -688,7 +719,8 @@ impl File {
 }
 
 /// Writes `bytes` to a new file at `path`, only if there is nothing there. The file appears
-/// whole or not at all, with the same permissions as any other new file.
+/// whole or not at all, with the same permissions as any other new file. On Unix, a drive that
+/// cannot rename without overwriting, such as exFAT on macOS, shows it empty for a moment first.
 ///
 /// # Errors
 ///
@@ -712,11 +744,32 @@ pub fn create_new(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), Error> {
     let full = long(path).map_err(io_at(path))?;
     let mut temp = temporary(&full, false).map_err(io_at(path))?;
     temp.write_all(bytes)
-        .and_then(|()| temp.as_file().sync_all())
+        .and_then(|()| sync(temp.as_file()))
         .map_err(io_at(path))?;
-    temp.persist_noclobber(&full)
-        .map_err(|e| io_at(path)(e.error))?;
+    if let Err(failed) = temp.persist_noclobber(&full) {
+        use std::io::ErrorKind::{PermissionDenied, Unsupported};
+        // Drives that cannot rename without overwriting, nor make the hard link that is tried
+        // instead, say either. If it was something else, this fails too, and says so.
+        if !cfg!(unix) || !matches!(failed.error.kind(), Unsupported | PermissionDenied) {
+            return Err(io_at(path)(failed.error));
+        }
+        persist_claimed(failed.file, &full).map_err(io_at(path))?;
+    }
     sync_folder(path);
+    Ok(())
+}
+
+/// Gives a temporary file its name by first taking the name with an empty file, which every drive
+/// refuses to do if there is something there.
+fn persist_claimed(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    temp.persist(path).map_err(|failed| {
+        let _ = fs::remove_file(path);
+        failed.error
+    })?;
     Ok(())
 }
 
@@ -724,10 +777,10 @@ pub fn create_new(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), Error> {
 /// old contents or the new. `check` runs last, and can still call the replacement off.
 ///
 /// An existing file keeps its permissions and, where the system allows, its owner and group;
-/// Windows ReplaceFileW preserves its ACL and attributes. On Linux its POSIX ACL is kept too. If
-/// the group cannot be kept, the group and everyone else are left only the access both had. A new
-/// file gets the same permissions as any other new file. The final check cannot exclude writes by unrelated processes after it
-/// returns.
+/// Windows ReplaceFileW preserves its ACL and attributes. On Linux and macOS its ACL is kept too.
+/// If the group cannot be kept, the group and everyone else are left only the access both had. A
+/// new file gets the same permissions as any other new file. The final check cannot exclude writes
+/// by unrelated processes after it returns.
 ///
 /// A symlink is itself replaced by a regular file, except that on Windows replacing a link to an
 /// existing file fails and changes nothing. [`File::save`] writes to the file a link points to.
@@ -808,11 +861,19 @@ fn write_through(
     let mut temp = temporary(&full, private || existing.is_some()).map_err(io_at(path))?;
     if let Some(metadata) = existing {
         keep_protection(temp.as_file(), &full, &metadata).map_err(io_at(path))?;
+    } else if private {
+        #[cfg(target_os = "macos")]
+        macos_acl::clear(temp.as_file()).map_err(io_at(path))?;
     }
-    temp.write_all(bytes)
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(io_at(path))?;
-    check()?;
+    let ready = temp
+        .write_all(bytes)
+        .and_then(|()| sync(temp.as_file()))
+        .map_err(io_at(path))
+        .and_then(|()| check());
+    if let Err(error) = ready {
+        allow_removal(temp.as_file());
+        return Err(error);
+    }
     persist(temp, path)?;
     sync_folder(path);
     Ok(())
@@ -857,8 +918,19 @@ fn keep_protection(file: &fs::File, path: &Path, target: &fs::Metadata) -> std::
     #[cfg(target_os = "linux")]
     let acl = acl::read(path)?;
     #[cfg(not(target_os = "linux"))]
-    let (acl, _) = (None, path);
-    protect(file, target.mode(), acl, group_kept)
+    let acl = None;
+    protect(file, target.mode(), acl, group_kept)?;
+    #[cfg(target_os = "macos")]
+    macos_acl::copy(path, file)?;
+    let _ = path;
+    Ok(())
+}
+
+/// Lets a temporary file be deleted, which the access control list it took on may forbid.
+fn allow_removal(file: &fs::File) {
+    #[cfg(target_os = "macos")]
+    let _ = macos_acl::clear(file);
+    let _ = file;
 }
 
 #[cfg(not(unix))]
@@ -965,6 +1037,119 @@ mod acl {
     }
 }
 
+/// Access control lists on macOS. Unlike those of Linux they are apart from the permission bits,
+/// and a new file takes on what its folder hands down whatever permissions it is created with.
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::{
+        ffi::{CString, c_char, c_int, c_void},
+        fs, io,
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+        path::Path,
+    };
+
+    // From <sys/acl.h>, in the system library that every program is linked to.
+    unsafe extern "C" {
+        fn acl_get_file(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+    /// The only kind that macOS has.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ENOENT: i32 = 2;
+    const ENOTSUP: i32 = 45;
+    const EOPNOTSUPP: i32 = 102;
+
+    /// A list that the system allocated, never null.
+    struct List(*mut c_void);
+
+    impl Drop for List {
+        fn drop(&mut self) {
+            // SAFETY: the system allocated it, and nothing else frees it.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    impl List {
+        /// Takes what one of the functions above has just returned.
+        fn new(acl: *mut c_void) -> io::Result<Self> {
+            if acl.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(acl))
+            }
+        }
+
+        /// `None` if the file has no list, which is reported as "not found", or the filesystem
+        /// has none.
+        fn found(acl: *mut c_void) -> io::Result<Option<Self>> {
+            match Self::new(acl) {
+                Ok(list) => Ok(Some(list)),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(ENOENT | ENOTSUP | EOPNOTSUPP)) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        }
+
+        fn set(&self, file: &fs::File) -> io::Result<()> {
+            // SAFETY: the file is open and the list is valid. Neither is kept.
+            if unsafe { acl_set_fd_np(file.as_raw_fd(), self.0, ACL_TYPE_EXTENDED) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
+
+    /// Gives `file` the list of the file at `path`, or none if that has none.
+    pub fn copy(path: &Path, file: &fs::File) -> io::Result<()> {
+        let name = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: the name is a live NUL-terminated string.
+        match List::found(unsafe { acl_get_file(name.as_ptr(), ACL_TYPE_EXTENDED) })? {
+            Some(list) => list.set(file),
+            None => clear(file),
+        }
+    }
+
+    pub fn clear(file: &fs::File) -> io::Result<()> {
+        // SAFETY: the file is open.
+        let list = List::found(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) })?;
+        if list.is_none() {
+            return Ok(());
+        }
+        // SAFETY: it only allocates. The list it returns has no entries.
+        List::new(unsafe { acl_init(1) })?.set(file)
+    }
+}
+
+/// Waits until the contents are on the drive.
+fn sync(file: &fs::File) -> std::io::Result<()> {
+    let result = file.sync_all();
+    // On macOS that also has the drive empty its own cache, which SMB shares cannot be asked to.
+    // What can be asked of them is the ordinary `fsync`.
+    #[cfg(target_os = "macos")]
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::Unsupported)
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn fsync(fd: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: the file is open.
+        return match unsafe { fsync(file.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        };
+    }
+    result
+}
+
 /// Makes the rename itself durable; without this a power cut can bring the old file back.
 // NOTE: the new contents are already in place, so a failure here is not reported as a failed
 // save. Some filesystems cannot sync a folder at all.
@@ -1069,7 +1254,10 @@ fn recover(
 
 #[cfg(not(windows))]
 fn persist(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Error> {
-    temp.persist(path).map_err(|e| io_at(path)(e.error))?;
+    temp.persist(path).map_err(|e| {
+        allow_removal(e.file.as_file());
+        io_at(path)(e.error)
+    })?;
     Ok(())
 }
 
@@ -1194,6 +1382,7 @@ mod tests {
             .open(&path)
             .unwrap();
         assert!(replace(&path, b"replacement", || Ok(())).is_err());
+        assert!(replace_private(&path, b"replacement").is_err());
         drop(handle);
         assert_eq!(fs::read(&path).unwrap(), b"original");
         let original_permissions = fs::metadata(&path).unwrap().permissions();
@@ -1201,6 +1390,7 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions.clone()).unwrap();
         assert!(replace(&path, b"replacement", || Ok(())).is_err());
+        assert!(replace_private(&path, b"replacement").is_err());
         fs::set_permissions(&path, original_permissions).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -1415,16 +1605,53 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
         assert_eq!(fs::read(&backup).unwrap(), b"old");
         assert_eq!(fs::read(new).unwrap(), b"new");
-        assert!(error.to_string().contains(&new.display().to_string()));
+        for kept in [&path, &backup, new] {
+            assert!(error.to_string().contains(&kept.display().to_string()));
+        }
 
-        // The old contents are gone, so the new ones are all there is.
-        let (_directory, path, temp, backup) = part_way(None, None);
-        let error = recover(std::io::Error::from_raw_os_error(1176), &path, temp, backup);
-        let Error::Interrupted { original, new, .. } = &error else {
-            panic!("{error:?}");
-        };
-        assert_eq!(*original, None);
-        assert_eq!(fs::read(new).unwrap(), b"new");
+        // The old contents are gone, so the new ones are all there is (both 1176 and 1177).
+        for code in [1176, 1177] {
+            let (_directory, path, temp, backup) = part_way(None, None);
+            let error = recover(std::io::Error::from_raw_os_error(code), &path, temp, backup);
+            let Error::Interrupted { original, new, .. } = &error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(*original, None, "{code}");
+            assert_eq!(fs::read(new).unwrap(), b"new", "{code}");
+            assert!(!error.to_string().contains("old contents"), "{error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_is_restored_even_for_another_error_code() {
+        let (directory, path, temp, backup) = part_way(None, Some("old"));
+        let error = recover(std::io::Error::from_raw_os_error(32), &path, temp, backup);
+        assert!(
+            matches!(&error, Error::Io { source, .. } if source.raw_os_error() == Some(32)),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_old_contents_are_put_back_at_a_long_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut folder = directory.path().to_owned();
+        folder.extend(["d".repeat(100), "d".repeat(100), "d".repeat(100)]);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.md");
+        let full = long(&path).unwrap();
+        let temp = temporary(&full, true).unwrap().into_temp_path();
+        let backup = full.with_file_name("backup~");
+        fs::write(&backup, b"old").unwrap();
+
+        let error = recover(std::io::Error::from_raw_os_error(1177), &path, temp, backup);
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     /// Someone else deleted the file, so there is nothing to rescue.
@@ -1524,12 +1751,49 @@ mod tests {
         assert_eq!(mode(&path), before);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn narrow_mode_clears_setgid_and_keeps_setuid_and_sticky() {
+        for (from, narrowed) in [
+            (0o2755, 0o0755),
+            (0o4750, 0o4700),
+            (0o1750, 0o1700),
+            (0o6740, 0o4700),
+        ] {
+            assert_eq!(narrow_mode(from), narrowed, "{from:o}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn an_access_control_list_of_another_format_is_refused() {
         for mut bytes in [vec![], vec![3, 0, 0, 0], vec![2, 0, 0, 0, 1]] {
             assert!(acl::narrow(&mut bytes).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn narrowing_an_acl_caps_group_and_other_by_the_mask() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (0x01u16, 6u16, u32::MAX), // owner
+            (0x02, 6, 1),              // named user
+            (0x04, 6, u32::MAX),       // group
+            (0x10, 4, u32::MAX),       // mask (tighter than group and other)
+            (0x20, 6, u32::MAX),       // other
+        ] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(permissions.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+        }
+        acl::narrow(&mut bytes).unwrap();
+        let perm = |entry_index: usize| bytes[4 + entry_index * 8 + 2];
+        assert_eq!(perm(0), 6); // owner unchanged
+        assert_eq!(perm(1), 6); // named user unchanged
+        assert_eq!(perm(2), 4); // group capped by mask
+        assert_eq!(perm(3), 4); // mask unchanged
+        assert_eq!(perm(4), 4); // other capped by mask
     }
 
     #[test]
@@ -1679,9 +1943,14 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         for (given, expected) in [
             (r"C:\a\b.md", r"\\?\C:\a\b.md".to_owned()),
+            (r"c:\a\b.md", r"\\?\c:\a\b.md".to_owned()),
             (r"C:/a/./c/../b.md", r"\\?\C:\a\b.md".to_owned()),
             (
                 r"\\server\share\b.md",
+                r"\\?\UNC\server\share\b.md".to_owned(),
+            ),
+            (
+                r"\\?\UNC\server\share\b.md",
                 r"\\?\UNC\server\share\b.md".to_owned(),
             ),
             (r"\\?\C:\a\b.md", r"\\?\C:\a\b.md".to_owned()),
@@ -1816,7 +2085,27 @@ mod tests {
         let json = r#"{"text":"a\nb\nc\n","endings":["\r\n","\r","\n"],"bom":false}"#;
         assert_eq!(serde_json::to_string(&text).unwrap(), json);
         assert_eq!(serde_json::from_str::<Text>(json).unwrap(), text);
-        assert!(serde_json::from_str::<LineEnding>(r#""x""#).is_err());
+
+        let empty_bom = Text::decode(b"\xef\xbb\xbf").unwrap();
+        let bom_json = r#"{"text":"","endings":[],"bom":true}"#;
+        assert_eq!(serde_json::to_string(&empty_bom).unwrap(), bom_json);
+        assert_eq!(serde_json::from_str::<Text>(bom_json).unwrap(), empty_bom);
+
+        for (ending, encoded) in [
+            (LineEnding::Lf, r#""\n""#),
+            (LineEnding::CrLf, r#""\r\n""#),
+            (LineEnding::Cr, r#""\r""#),
+        ] {
+            assert_eq!(serde_json::to_string(&ending).unwrap(), encoded);
+            assert_eq!(serde_json::from_str::<LineEnding>(encoded).unwrap(), ending);
+        }
+        for invalid in [r#""x""#, r#""\n\r""#, r#""""#] {
+            assert!(
+                serde_json::from_str::<LineEnding>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(serde_json::from_str::<Text>(r#"{"text":"","endings":[]}"#).is_err());
     }
 
     /// Making a symlink on Windows needs a privilege that tests may not have.
@@ -1831,6 +2120,7 @@ mod tests {
         symlink(&target, &link).unwrap();
 
         let mut file = File::open(&link).unwrap();
+        assert_eq!(file.path(), fs::canonicalize(&target).unwrap());
         file.save(Text::decode(b"saved").unwrap(), Overwrite::Never)
             .unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -1840,6 +2130,20 @@ mod tests {
         assert!(!fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read(&link).unwrap(), b"replaced");
         assert_eq!(fs::read(&target).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_dangling_symlink_reports_not_found() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("dangling.md");
+        symlink(directory.path().join("nowhere.md"), &link).unwrap();
+        let error = File::open(&link).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+        ));
     }
 
     #[test]
@@ -1864,6 +2168,48 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"first");
         assert!(folder.is_dir());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    /// The way that is left on drives that cannot rename without overwriting.
+    #[test]
+    fn a_name_is_claimed_only_if_nothing_has_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.md");
+        let written = |contents: &[u8]| {
+            let mut temp = temporary(&path, false).unwrap();
+            temp.write_all(contents).unwrap();
+            persist_claimed(temp, &path)
+        };
+        written(b"first").unwrap();
+        let error = written(b"second").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        let missing_parent = directory.path().join("absent").join("a.md");
+        let mut temp = temporary(&path, false).unwrap();
+        temp.write_all(b"third").unwrap();
+        let error = persist_claimed(temp, &missing_parent).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn folder_of_uses_current_folder_when_no_parent_is_given() {
+        assert_eq!(folder_of(Path::new("")), Path::new("."));
+        assert_eq!(folder_of(Path::new("notes.txt")), Path::new("."));
+        assert_eq!(folder_of(Path::new("dir/notes.txt")), Path::new("dir"));
+    }
+
+    #[test]
+    fn a_file_is_gone_only_if_its_place_can_be_reached() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_gone(&Error::from(ErrorKind::NotFound)));
+        assert!(!is_gone(&Error::from(ErrorKind::PermissionDenied)));
+        // No such file or folder, and then no such server or share.
+        #[cfg(windows)]
+        for (code, gone) in [(2, true), (3, true), (53, false), (67, false)] {
+            assert_eq!(is_gone(&Error::from_raw_os_error(code)), gone, "{code}");
+        }
     }
 
     /// The link is there, though what it points to is not.

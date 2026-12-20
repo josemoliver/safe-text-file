@@ -146,7 +146,7 @@ hold the old and the new contents: show them to the person.
 
 | | Unix | Windows |
 |---|---|---|
-| Existing file | Keeps its permissions (on Linux also its POSIX ACL), and owner and group where allowed | `ReplaceFileW` keeps its access control list and attributes |
+| Existing file | Keeps its permissions (on Linux and macOS also its ACL), and owner and group where allowed | `ReplaceFileW` keeps its access control list and attributes |
 | New file from `create_new`, `replace` or `recreate` | As any new file (subject to the umask) | Inherits from the folder |
 | New file from `replace_private` | Owner only | Inherits from the folder |
 
@@ -162,6 +162,17 @@ Read these before relying on the crate.
 - **This is not a lock.** Another program can still write in the instant after the last check.
 - **The folder must be writable** too, as the temporary file is made there. `is_readonly` only
   tells about the file.
+- **Network and other drives:** saving is tested on a Windows share, an exFAT disk on macOS, and
+  NFS and SMB from Linux and macOS, each served by the same machine. One real file server, Samba
+  on Linux, has been tried from Windows. Where a drive cannot rename without overwriting, as with
+  exFAT on macOS, a file from `create_new` or `recreate` is empty for a moment before its contents
+  appear.
+- **Outside changes on network drives** can be seen late, because the system caches. On SMB, from
+  Windows, Linux or macOS, a change made on the server itself, not through SMB, may go unnoticed
+  and be overwritten. Just after another computer deletes a file, `recreate` may still refuse.
+- **A lost connection** makes a save fail with `Error::Io` on a Windows share and on an NFS or SMB
+  `soft` mount from Linux. It instead makes the save wait for the server on a `hard` NFS mount,
+  the usual default, and on SMB from macOS. Call from a thread of its own if that matters.
 - **Folder syncing** after a save is done on Unix only, and a failure there is not reported.
 
 ### Contents
@@ -178,8 +189,8 @@ Read these before relying on the crate.
 - **Symlinks:** `File::open` follows them. On Unix `replace` and `replace_private` replace the
   link itself with a regular file; on Windows they fail if it leads to an existing file.
   Canonicalize the path first to write to the file it leads to.
-- **Extended attributes** are not carried over on Linux and macOS, nor are ACLs, except POSIX
-  ACLs on Linux.
+- **Extended attributes** are not carried over on Linux and macOS. ACLs are, except NFSv4 ones on
+  Linux.
 
 ### Windows and leftovers
 

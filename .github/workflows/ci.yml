@@ -42,6 +42,143 @@ jobs:
       - run: cargo check --all-targets
       - run: cargo check --all-targets --all-features
 
+  # Real network drives, each served by the machine that uses it.
+  network-drives:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, drive: nfs }
+          # Alone, so that it cannot go on using the connection of an earlier mount.
+          - { os: ubuntu-latest, drive: nfs-hard }
+          - { os: ubuntu-latest, drive: smb }
+          - { os: macos-latest, drive: nfs }
+          - { os: macos-latest, drive: smb }
+          - { os: windows-latest, drive: share }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --test drives --no-run
+      - name: Mount NFS on Linux
+        if: runner.os == 'Linux' && startsWith(matrix.drive, 'nfs')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nfs-kernel-server nfs-common
+          sudo mkdir -p /srv/stf /mnt/stf
+          sudo chown "$(id -u):$(id -g)" /srv/stf
+          # insecure: the relay of the connection test connects from an ordinary port.
+          echo '/srv/stf 127.0.0.1(rw,sync,no_subtree_check,insecure,fsid=0)' | sudo tee /etc/exports
+          sudo systemctl restart nfs-kernel-server
+          sudo exportfs -ra
+          # For the tests that mount through a relay. `soft` makes a lost server an error.
+          mount='sudo -n mount -t nfs4 -o port={port},nosharecache,timeo=10,retrans=2'
+          if [ "${{ matrix.drive }}" = nfs-hard ]; then
+            echo "STF_MOUNT_HARD=$mount,hard 127.0.0.1:/ {folder}" >> "$GITHUB_ENV"
+          else
+            sudo mount -t nfs4 127.0.0.1:/ /mnt/stf
+            echo STF_SERVED=/srv/stf >> "$GITHUB_ENV"
+            echo STF_DRIVE=/mnt/stf >> "$GITHUB_ENV"
+            echo "STF_MOUNT=$mount,soft 127.0.0.1:/ {folder}" >> "$GITHUB_ENV"
+          fi
+          echo STF_SERVER=127.0.0.1:2049 >> "$GITHUB_ENV"
+          echo STF_ROOT=/srv/stf >> "$GITHUB_ENV"
+      - name: Mount SMB on Linux
+        if: runner.os == 'Linux' && matrix.drive == 'smb'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y samba cifs-utils
+          sudo mkdir -p /srv/stf /mnt/stf
+          sudo chown "$(id -u):$(id -g)" /srv/stf
+          printf '[stf]\npath = /srv/stf\nread only = no\n' | sudo tee -a /etc/samba/smb.conf
+          password=$(openssl rand -hex 16)
+          printf '%s\n%s\n' "$password" "$password" | sudo smbpasswd -a -s "$USER"
+          sudo systemctl restart smbd
+          # Outside changes come from a second client, without a cache so that what it reads is
+          # what the server has. Changes made on the server itself, going around SMB, may go
+          # unnoticed, so they are not tested.
+          options="username=$USER,password=$password,uid=$(id -u),gid=$(id -g),nosharesock"
+          sudo mkdir -p /mnt/stf-other
+          sudo mount -t cifs //127.0.0.1/stf /mnt/stf -o "$options"
+          sudo mount -t cifs //127.0.0.1/stf /mnt/stf-other -o "$options,cache=none"
+          echo STF_SERVED=/mnt/stf-other >> "$GITHUB_ENV"
+          echo STF_DRIVE=/mnt/stf >> "$GITHUB_ENV"
+          relayed="username=$USER,password=$password,uid=$(id -u),gid=$(id -g),nosharesock,soft,echo_interval=1"
+          echo "STF_MOUNT=sudo -n mount -t cifs //127.0.0.1/stf {folder} -o port={port},$relayed" >> "$GITHUB_ENV"
+          echo STF_SERVER=127.0.0.1:445 >> "$GITHUB_ENV"
+          echo STF_ROOT=/srv/stf >> "$GITHUB_ENV"
+      - name: Mount NFS on macOS
+        if: runner.os == 'macOS' && matrix.drive == 'nfs'
+        run: |
+          mkdir /private/tmp/stf-served /private/tmp/stf-mounted
+          echo "/private/tmp/stf-served -mapall=$(id -u):$(id -g) localhost" | sudo tee /etc/exports
+          sudo nfsd enable || true
+          sudo nfsd restart
+          sleep 5
+          # nolocks: the lock service may not be up yet, and nothing here takes a lock.
+          sudo mount -t nfs -o resvport,nolocks localhost:/private/tmp/stf-served /private/tmp/stf-mounted
+          echo STF_SERVED=/private/tmp/stf-served >> "$GITHUB_ENV"
+          echo STF_DRIVE=/private/tmp/stf-mounted >> "$GITHUB_ENV"
+      # Samba rather than the system's own file sharing, which cannot be set up unattended.
+      - name: Mount SMB on macOS
+        if: runner.os == 'macOS' && matrix.drive == 'smb'
+        run: |
+          brew install samba
+          samba=$(brew --prefix samba)
+          smbd=$(find -L "$samba" -type f -name '*smbd' | head -1)
+          smbpasswd=$(find -L "$samba" -type f -name '*smbpasswd' | head -1)
+          mkdir -p /private/tmp/stf-served /private/tmp/stf-mounted /private/tmp/stf-samba
+          {
+            echo '[global]'
+            echo 'smb ports = 1445'
+            for name in 'private dir' 'lock directory' 'state directory' 'cache directory' 'pid directory' 'ncalrpc dir'; do
+              echo "$name = /private/tmp/stf-samba"
+            done
+            echo "log file = /private/tmp/stf-samba/log"
+            # The same folder twice, so that it can be mounted by two clients.
+            printf '[%s]\npath = /private/tmp/stf-served\nread only = no\nforce user = %s\n' stf "$USER" other "$USER"
+          } > /private/tmp/stf-samba/smb.conf
+          password=$(openssl rand -hex 16)
+          printf '%s\n%s\n' "$password" "$password" | sudo "$smbpasswd" -c /private/tmp/stf-samba/smb.conf -a -s "$USER"
+          sudo "$smbd" -D -s /private/tmp/stf-samba/smb.conf
+          sleep 5
+          share="//$USER:$password@127.0.0.1"
+          mkdir /private/tmp/stf-other
+          mount -t smbfs -o nobrowse "$share:1445/stf" /private/tmp/stf-mounted
+          mount -t smbfs -o nobrowse "$share:1445/other" /private/tmp/stf-other
+          # This Samba cannot make folders for a client, so they are made on its own disk.
+          echo STF_SERVED=/private/tmp/stf-other >> "$GITHUB_ENV"
+          echo STF_FOLDERS=/private/tmp/stf-served >> "$GITHUB_ENV"
+          echo STF_DRIVE=/private/tmp/stf-mounted >> "$GITHUB_ENV"
+          echo "STF_MOUNT=mount -t smbfs -o nobrowse,soft $share:{port}/stf {folder}" >> "$GITHUB_ENV"
+          echo "STF_MOUNT_HARD=mount -t smbfs -o nobrowse,soft $share:{port}/stf {folder}" >> "$GITHUB_ENV"
+          echo STF_SERVER=127.0.0.1:1445 >> "$GITHUB_ENV"
+          echo STF_ROOT=/private/tmp/stf-served >> "$GITHUB_ENV"
+      - name: Share a folder on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory C:\stf-served | Out-Null
+          net share stf=C:\stf-served /GRANT:Everyone,FULL
+          "STF_SHARE=stf" >> $env:GITHUB_ENV
+          "STF_SERVED=C:\stf-served" >> $env:GITHUB_ENV
+          "STF_DRIVE=\\localhost\stf" >> $env:GITHUB_ENV
+      - run: cargo test --test drives -- --ignored --nocapture mounted
+        if: matrix.drive != 'nfs-hard'
+      - name: Removed share
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test --test drives -- --ignored --nocapture removed
+      - name: Slow and lost connections
+        if: ${{ !cancelled() && env.STF_MOUNT != '' }}
+        run: |
+          # Without the direct mount, or the NFS client would go on using its connection.
+          if [ "${{ matrix.drive }}" = nfs ] && [ "$RUNNER_OS" = Linux ]; then sudo umount /mnt/stf; fi
+          cargo test --test drives -- --ignored --nocapture connection
+      - name: Hard mount
+        if: ${{ !cancelled() && env.STF_MOUNT_HARD != '' }}
+        run: cargo test --test drives -- --ignored --nocapture hard_mount
+
   package:
     runs-on: ubuntu-latest
     steps:

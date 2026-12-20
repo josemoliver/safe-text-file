@@ -3,7 +3,25 @@
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0, a change in the
 second number may break the API.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-20
+
+### Fixed
+
+- On macOS, a replaced file keeps its own ACL instead of taking on the one its folder hands down,
+  and a new file from `replace_private` takes on none. Either could open a file to others.
+- On macOS, saving to SMB shares works, as does `create_new` on drives such as exFAT that cannot
+  rename without overwriting.
+- On Windows, a lost network share is reported as `Error::Io`, not as a deleted file.
+- A line ending in `\r` followed by an empty one ending in `\n` is no longer read back as one
+  line: `Text::set_text` keeps them apart, and `Text::encode` refuses them with `Error::Newlines`.
+- `File::is_readonly` is no longer `true` after a `save` that wrote the file.
+
+### Changed
+
+- The README says which drives and file servers saving was tried on, and that a change made on an
+  SMB server itself may go unnoticed and be overwritten.
+
+## [0.1.0] - 2026-12-20
 
 First version, taken from [OxideNotes](https://github.com/josemoliver/OxideNotes).
 
