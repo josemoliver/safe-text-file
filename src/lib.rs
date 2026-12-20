@@ -161,8 +161,8 @@ impl LineEnding {
     }
 }
 
-/// The contents of a file, as an editor works with them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The contents of a file, as an editor works with them. The default is that of an empty file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -178,6 +178,31 @@ pub struct Text {
 }
 
 impl Text {
+    /// Text that did not come from a file, such as an untitled document, with every line ending
+    /// in `ending` and no byte order mark. `text` may use any line endings; they only mark where
+    /// its lines break.
+    ///
+    /// Text without line breaks has nowhere to keep `ending`, so lines added to it later with
+    /// [`set_text`](Self::set_text) end in `\n`. Use [`set_endings`](Self::set_endings) then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use safe_text_file::{LineEnding, Text};
+    ///
+    /// let text = Text::new("one\ntwo\n", LineEnding::CrLf);
+    /// assert_eq!(text.encode()?, b"one\r\ntwo\r\n");
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn new(text: &str, ending: LineEnding) -> Self {
+        let mut new = Self {
+            text: normalize(text),
+            ..Self::default()
+        };
+        new.set_endings(ending);
+        new
+    }
+
     /// Reads the contents of a file.
     ///
     /// # Errors
@@ -285,7 +310,7 @@ impl Text {
     /// # Ok::<(), safe_text_file::Error>(())
     /// ```
     pub fn set_text(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = normalize(text);
         let old_lines: Vec<&str> = self.text.split('\n').collect();
         let new_lines: Vec<&str> = text.split('\n').collect();
         // An ending belongs to the line it ends; the last line has none.
@@ -314,8 +339,49 @@ impl Text {
         self.text = text;
     }
 
-    /// The most frequent ending; the first of those that tie.
-    fn usual_ending(&self) -> LineEnding {
+    /// Makes every line end in `ending`, as when a person asks to convert the file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use safe_text_file::{LineEnding, Text};
+    ///
+    /// let mut text = Text::decode(b"one\r\ntwo\n")?;
+    /// text.set_endings(LineEnding::Lf);
+    /// assert_eq!(text.encode()?, b"one\ntwo\n");
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn set_endings(&mut self, ending: LineEnding) {
+        self.endings = vec![ending; self.text.matches('\n').count()];
+    }
+
+    /// Whether the lines do not all end alike.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use safe_text_file::Text;
+    ///
+    /// assert!(Text::decode(b"one\r\ntwo\n")?.has_mixed_endings());
+    /// assert!(!Text::decode(b"one\r\ntwo\r\n")?.has_mixed_endings());
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn has_mixed_endings(&self) -> bool {
+        self.endings.windows(2).any(|pair| pair[0] != pair[1])
+    }
+
+    /// The most frequent ending, or the first of those that tie. `\n` if no line has one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use safe_text_file::{LineEnding, Text};
+    ///
+    /// let text = Text::decode(b"one\r\ntwo\nthree\r\n")?;
+    /// assert_eq!(text.usual_ending(), LineEnding::CrLf);
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn usual_ending(&self) -> LineEnding {
         // In the order they first appear, so at most three.
         let mut counts: Vec<(LineEnding, usize)> = Vec::new();
         for &ending in &self.endings {
@@ -331,6 +397,11 @@ impl Text {
             .max_by_key(|&(_, count)| count)
             .map_or(LineEnding::Lf, |(ending, _)| ending)
     }
+}
+
+/// `text` with every line ending made `\n`.
+fn normalize(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// The SHA-256 of `bytes`, in hexadecimal.
@@ -354,7 +425,7 @@ fn identity(path: &Path) -> std::io::Result<u64> {
 pub struct File {
     /// Where the file is, with symlinks resolved.
     path: PathBuf,
-    /// The [`fingerprint`] of the bytes last read or written.
+    /// The [`fingerprint`] of the bytes last read or written, or given to [`File::resume`].
     baseline: String,
     /// The text last read or written.
     text: Text,
@@ -444,6 +515,17 @@ impl Options {
         })
     }
 
+    /// Opens a file to go on with an edit begun earlier. See [`File::resume`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`open`](Self::open).
+    pub fn resume(&self, path: impl AsRef<Path>, baseline: &str) -> Result<File, Error> {
+        let mut file = self.open(path)?;
+        file.baseline = baseline.to_owned();
+        Ok(file)
+    }
+
     /// Writes `text` to a file that need not be open, or exist, and returns it opened. See
     /// [`File::save_as`].
     ///
@@ -474,11 +556,7 @@ impl Options {
         let mut file = File {
             path: resolve(path).map_err(io_at(path))?,
             baseline: String::new(),
-            text: Text {
-                text: String::new(),
-                endings: Vec::new(),
-                bom: false,
-            },
+            text: Text::default(),
             readonly: false,
             identity: 0,
             max_bytes: self.max_bytes,
@@ -581,7 +659,9 @@ impl File {
         &self.path
     }
 
-    /// The fingerprint of the bytes last read or written.
+    /// The [`fingerprint`] of the bytes last read or written, or what was given to
+    /// [`resume`](Self::resume) until the file is saved. It depends on nothing else, so it can be
+    /// stored.
     pub fn baseline(&self) -> &str {
         &self.baseline
     }
@@ -621,6 +701,43 @@ impl File {
     /// ```
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Options::default().open(path)
+    }
+
+    /// Opens a file to go on with an edit begun earlier, such as a draft kept through a crash.
+    /// `baseline` is what [`baseline`](Self::baseline) returned then, stored with the draft.
+    ///
+    /// If the file no longer holds what it did, it counts as changed on disk, just as if it had
+    /// been open all along: [`save`](Self::save) with [`Overwrite::Never`] refuses, and
+    /// [`external_copy`](Self::external_copy) gives what is there. Only the contents are compared,
+    /// so a file replaced by an identical one in the meantime counts as unchanged.
+    ///
+    /// [`text`](Self::text) is what is on disk now, not the draft nor what the draft began from.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`open`](Self::open). If the file is gone, [`save_as`](Self::save_as) with
+    /// [`Overwrite::Never`] can write the draft there again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let folder = tempfile::tempdir()?;
+    /// # let path = folder.path().join("notes.txt");
+    /// use safe_text_file::{Error, File, Overwrite, Text};
+    ///
+    /// std::fs::write(&path, "one")?;
+    /// let baseline = File::open(&path)?.baseline().to_owned();
+    /// let draft = Text::decode(b"one and a half")?;
+    ///
+    /// // The program stops, and someone edits the file before it runs again.
+    /// std::fs::write(&path, "theirs")?;
+    ///
+    /// let mut file = File::resume(&path, &baseline)?;
+    /// assert!(matches!(file.save(draft, Overwrite::Never), Err(Error::Changed)));
+    /// # Ok::<(), safe_text_file::Error>(())
+    /// ```
+    pub fn resume(path: impl AsRef<Path>, baseline: &str) -> Result<Self, Error> {
+        Self::options().resume(path, baseline)
     }
 
     /// Writes `text` to `path` and returns the file opened, as for "Save As" or the first save of

@@ -1,7 +1,7 @@
 //! Uses the crate as another one would, through its public names only.
 
 use safe_text_file::{
-    DEFAULT_MAX_BYTES, Error, File, Overwrite, Text, create_new, read_bytes, replace,
+    DEFAULT_MAX_BYTES, Error, File, LineEnding, Overwrite, Text, create_new, read_bytes, replace,
     replace_private,
 };
 use std::fs;
@@ -360,4 +360,84 @@ fn saving_as_a_name_that_windows_tidies_opens_the_file_it_made() {
     let path = directory.path().join("a.txt");
     assert_eq!(file.path(), fs::canonicalize(path).unwrap());
     assert!(!file.changed().unwrap());
+}
+
+#[test]
+fn a_resumed_file_notices_what_changed_in_the_meantime() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    fs::write(&path, "original").unwrap();
+    let baseline = File::open(&path).unwrap().baseline().to_owned();
+
+    // Unchanged, even if replaced by an identical file.
+    let mut file = File::resume(&path, &baseline).unwrap();
+    assert!(!file.changed().unwrap());
+    file.save(text("draft"), Overwrite::Never).unwrap();
+    replace(&path, b"original", || Ok(())).unwrap();
+    assert!(!File::resume(&path, &baseline).unwrap().changed().unwrap());
+
+    // Changed. What is on disk can be seen, and then overwritten.
+    fs::write(&path, "theirs").unwrap();
+    let mut file = File::resume(&path, &baseline).unwrap();
+    assert_eq!(file.baseline(), baseline);
+    assert_eq!(file.text(), &text("theirs"));
+    // Not even text equal to what is there, or to what was, passes for a save.
+    for contents in ["draft", "theirs", "original"] {
+        assert!(matches!(
+            file.save(text(contents), Overwrite::Never),
+            Err(Error::Changed)
+        ));
+    }
+    let copy = file.external_copy().unwrap().unwrap();
+    assert_eq!(copy.text, text("theirs"));
+    file.save(text("draft"), Overwrite::Revision(&copy.revision))
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"draft");
+    assert!(!file.changed().unwrap());
+    file.save(text("more"), Overwrite::Never).unwrap();
+
+    // A damaged baseline permits nothing.
+    for damaged in ["", "nonsense"] {
+        assert!(File::resume(&path, damaged).unwrap().changed().unwrap());
+    }
+    assert!(matches!(
+        File::options().max_bytes(3).resume(&path, &baseline),
+        Err(Error::TooLarge(3))
+    ));
+    fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        File::resume(&path, &baseline),
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+    ));
+}
+
+#[test]
+fn text_can_be_made_and_converted_to_any_ending() {
+    assert_eq!(Text::default(), text(""));
+    for ending in [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr] {
+        // Empty lines too, which must not run together.
+        let expected = ["one", "", "", "two", ""].join(ending.as_str());
+        let made = Text::new("one\r\n\n\rtwo\n", ending);
+        assert_eq!(made.encode().unwrap(), expected.as_bytes());
+
+        let mut converted = text("\u{feff}one\r\n\n\rtwo\n");
+        assert!(converted.has_mixed_endings());
+        converted.set_endings(ending);
+        assert!(!converted.has_mixed_endings());
+        assert_eq!(converted.usual_ending(), ending);
+        // The mark stays.
+        assert!(converted.bom);
+        converted.bom = false;
+        assert_eq!(converted, made);
+
+        assert_eq!(Text::new("one", ending), text("one"));
+    }
+    assert_eq!(text("one").usual_ending(), LineEnding::Lf);
+    assert!(!text("one").has_mixed_endings());
+
+    // Mended if it did not match its lines.
+    let mut broken = text("one\n");
+    broken.endings.clear();
+    broken.set_endings(LineEnding::Lf);
+    assert_eq!(broken, text("one\n"));
 }
