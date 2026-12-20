@@ -88,9 +88,10 @@ fn keeps_its_promises(folder: &Path, outside: &Path) {
         matches!(&refused, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::AlreadyExists),
         "{refused:?}"
     );
-    fs::write(&saved_as, b"THEIRS").unwrap();
+    // The same size, as above: a client that has not noticed a longer file reads it wrongly.
+    fs::write(&saved_as, b"MORE").unwrap();
     let copy = renamed.external_copy().unwrap().unwrap();
-    assert_eq!(copy.text, text("THEIRS"));
+    assert_eq!(copy.text, text("MORE"));
     let mut resumed = File::resume(folder.join("b.txt"), renamed.baseline()).unwrap();
     assert!(resumed.changed().unwrap());
     resumed
